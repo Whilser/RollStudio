@@ -77,42 +77,23 @@ enum Engine {
             p.videos[i].displayHeight = m.displayHeight
         }
     }
-    static func themeURL() throws -> URL {
-        let parent = Bundle.main.bundleURL.deletingLastPathComponent()
-        let suffix = "DropNRoll.app/Contents/Resources/travelcard-Wanderlust-1min.bundle"
-        for dir in [parent,parent.deletingLastPathComponent(),URL(fileURLWithPath:fm.currentDirectoryPath)] {
-            let url = dir.appendingPathComponent(suffix)
-            if fm.fileExists(atPath:url.appendingPathComponent("info.plist").path) { return url }
+    static func musicCutPoints(_ p:Project,total:Int) throws -> [Int] {
+        guard total > 0 else {return [0]}
+        let step = ["Редкая":120,"Средняя":75,"Частая":36][p.density] ?? 75
+        let accents = try p.music.map { try beats($0,start:p.musicStart,seconds:(total+29)/30) } ?? []
+        let phrase = [1.2,1.0,0.65,0.65,1.4,1.0,0.7,1.35]
+        var cuts = [0]
+        while let start = cuts.last, start < total {
+            try Task.checkCancellation()
+            let target = start+Int(Double(step)*phrase[(cuts.count-1) % phrase.count])
+            let near = accents.filter { $0 > start+max(12,step/3) && $0 <= total }
+            var end = min(total,near.min(by:{abs($0-target)<abs($1-target)}) ?? target)
+            if total-end < step/2 || target >= total {end=total}
+            cuts.append(end)
         }
-        throw Failure("Для Wanderlust поместите RollStudio.app рядом с оригинальным DropNRoll.app.")
+        return cuts
     }
-    static func template(alt: Bool) throws -> ([Shot],URL) {
-        let url = try themeURL()
-        let root = try PropertyListSerialization.propertyList(from:Data(contentsOf:url.appendingPathComponent("info.plist")),format:nil) as? [String:Any]
-        let start = "2fe041d8ef1acd65ea18b009fe5fe63f", length = "e02d2ae03de9d493df2b6b2d2813d302", label = "b78a3223503896721cca1303f776159b"
-        guard let variants = root?["5a22bc49e87612584eed75bba239c837"] as? [[String:Any]], variants.count >= 2,
-              let music = root?["77a3c2e01c2769fdc7a6fbf9d93d9add"] as? String else { throw Failure("Неизвестный формат темы") }
-        let variant = variants[alt ? 1:0]
-        guard let rows = variant["e913cbc12d24106eeaac040c19a4f7c1"] as? [[String:Any]] else { throw Failure("В теме нет разметки") }
-        let effects = variant["527e4752a2eecd45e2d54bad52433916"] as? [[String:Any]] ?? []
-        let groups = variant["a37ede293936e29279ed543129451ec3"] as? [[String:Any]] ?? []
-        let shots = try rows.map { row -> Shot in
-            guard let t = row[start] as? Int, let n = row[length] as? Int, let name = row[label] as? String, n > 0 else { throw Failure("Повреждён блок темы") }
-            let title = (row["8957b8a4d2d2d8f7e4c5f7a4c365255f"] as? [String:String])?["English"]
-            var shot = Shot(kind:title != nil ? .title : name.hasPrefix("Uncut") ? .live : .montage,frames:n,title:title ?? "",scale:name.components(separatedBy:".").first ?? "")
-            shot.group = groups.firstIndex { g in
-                let a = g[start] as? Int ?? -1
-                return t >= a && t < a + (g[length] as? Int ?? 0)
-            }
-            for fx in effects {
-                guard let a = fx[start] as? Int, let b = fx[length] as? Int, let tag = fx[label] as? String, a < t+n, a+b > t else { continue }
-                let e = Effect(name:tag.lowercased(),start:a-t,frames:b)
-                if !shot.effects.contains(e) { shot.effects.append(e) }
-            }
-            return shot
-        }
-        return (shots,url.appendingPathComponent(music))
-    }
+
     static func generate(_ input: Project, keepTimeline: Bool = false, only: UUID? = nil) throws -> Project {
         guard !input.videos.isEmpty else { throw Failure("Добавьте хотя бы один видеоклип") }
         var p = input
@@ -123,95 +104,111 @@ enum Engine {
         }
         if keepTimeline {
             guard !p.shots.isEmpty else { throw Failure("Шкала пуста") }
-        } else if p.mode.hasPrefix("Wanderlust") {
-            (p.shots,p.music) = try template(alt:p.mode.contains("альт"))
-            p.musicStart = 0
-            for i in p.shots.indices { p.shots[i].title = p.shots[i].title.replacingOccurrences(of:"##",with:p.author.isEmpty ? NSFullUserName() : p.author) }
         } else {
-            let total = p.seconds * 30, step = ["Редкая":120,"Средняя":75,"Частая":36][p.density] ?? 75
-            let accents = try p.music.map { try beats($0,start:p.musicStart,seconds:p.seconds) } ?? []
-            var t = 0
-            p.shots = []
-            while t < total {
-                let phrase = [1.2,1.0,0.65,0.65,1.4,1.0,0.7,1.35]
-                let target = t+Int(Double(step)*phrase[p.shots.count % phrase.count])
-                let near = accents.filter { $0 > t+max(12,step/3) && $0 <= total }
-                var end = min(total,near.min(by:{ abs($0-target) < abs($1-target) }) ?? target)
-                if total-end < step/2 || target >= total { end = total }
-                var slot = Shot(frames:end-t)
-                let index = p.shots.count
-                if index % 8 == 0 && slot.frames >= 42 { slot.playbackRate = 0.65 }
-                if index % 8 == 1 && slot.frames >= 36 { slot.playbackRate = 1.5 }
-                if index % 8 == 4 && slot.frames >= 48 {
-                    slot.holdFrames = max(22,min(39,slot.frames/2))
-                    slot.effects.append(Effect(name:"effect=bw",start:0,frames:slot.frames))
+            let cuts = try musicCutPoints(p,total:p.seconds*30)
+            p.shots = zip(cuts,cuts.dropFirst()).enumerated().map { i,range in
+                var shot=Shot(frames:range.1-range.0)
+                if input.shots.indices.contains(i) {
+                    shot.originalAudio=input.shots[i].originalAudio
+                    shot.originalVolume=input.shots[i].originalVolume
                 }
-                p.shots.append(slot)
-                t = end
+                return shot
             }
         }
-        var previous: UUID?, groupSource: [Int:(UUID,Int)] = [:]
-        let sorted = p.eligible.sorted { $0.date < $1.date }
-        var cursor = 0
-        var nextOffset: [UUID:Int] = [:]
+
+        let sources = Dictionary(uniqueKeysWithValues:p.eligible.map { ($0.id,$0) })
+        func sourceKey(_ media:Media) -> URL {
+            media.url.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var reserved = Set<URL>()
+        var pending = [Int]()
         for i in p.shots.indices {
-            var shot = p.shots[i]
-            try Task.checkCancellation()
+            let shot=p.shots[i]
             if keepTimeline && (shot.locked || (only != nil && shot.id != only)) {
-                if let id=shot.source {
-                    previous=id; nextOffset[id]=shot.offset+consumed(shot)
-                    if p.chronological { cursor=sorted.firstIndex(where:{$0.id==id}) ?? cursor }
+                if shot.kind != .title, let media=sources[shot.source ?? UUID()] {
+                    let alreadyUsed = !reserved.insert(sourceKey(media)).inserted
+                    if alreadyUsed && only == nil {
+                        throw Failure("В закреплённых планах повторяется исходник «\(media.name)». Снимите одну из фиксаций.")
+                    }
                 }
                 continue
             }
-            let old = input.shots.indices.contains(i) ? input.shots[i] : nil
-            if let old, old.locked, old.frames == shot.frames, old.source == nil || p.eligible.contains(where:{$0.id == old.source}) { p.shots[i] = old; continue }
-            guard shot.kind != .title else { continue }
-            let needs = consumed(shot)
-            var candidates = p.chronological ? Array(sorted[cursor...]) : sorted
-            if only != nil {
-                if p.chronological, let next = p.shots.dropFirst(i+1).compactMap(\.source).first,
-                   let limit = sorted.firstIndex(where:{$0.id == next}), limit >= cursor {
-                    candidates = Array(sorted[cursor...limit])
+            if !keepTimeline, input.shots.indices.contains(i) {
+                let old=input.shots[i]
+                if old.locked && old.frames == shot.frames,
+                   old.kind == .title || sources[old.source ?? UUID()] != nil {
+                    if let media=sources[old.source ?? UUID()], old.kind != .title,
+                       !reserved.insert(sourceKey(media)).inserted {
+                        throw Failure("В закреплённых планах повторяется исходник «\(media.name)». Снимите одну из фиксаций.")
+                    }
+                    p.shots[i]=old
+                    continue
                 }
-                let alternatives = candidates.filter { $0.id != shot.source }
-                if !alternatives.isEmpty { candidates = alternatives }
             }
-            var pool = candidates.filter { $0.frames >= needs }
-            if pool.isEmpty { pool = candidates }
-            if pool.count > 1 && !p.chronological { pool.removeAll { $0.id == (only != nil ? shot.source : previous) } }
-            let framing = shot.scale == "Любой" ? ["Wide","Middle","Closeup"][i % 3] : shot.scale
-            let want: Double = framing == "Closeup" ? 0.5 : framing == "Middle" ? 0.2 : 0
-            var media = pool.randomElement()!
+            if shot.kind != .title {pending.append(i)}
+        }
+
+        var seen=reserved
+        let available=p.eligible.sorted { $0.date < $1.date }.filter { seen.insert(sourceKey($0)).inserted }
+        guard available.count >= pending.count else {
+            throw Failure("Для монтажа без повторов нужно ещё \(pending.count-available.count) подходящих исходников. Добавьте видео, уменьшите длительность или выберите меньшую плотность склеек.")
+        }
+
+        var pool=available
+        for (position,i) in pending.enumerated() {
+            try Task.checkCancellation()
+            var shot=p.shots[i]
+            let needs=shot.frames
+            var candidates=pool
             if p.chronological {
-                let ideal = min(sorted.count-1, i*sorted.count/p.shots.count)
-                media = pool.first(where: { m in (sorted.firstIndex(of:m) ?? 0) >= ideal }) ?? pool.last!
-            } else if p.faces {
-                media = pool.shuffled().min { a,b in
-                    (a.samples.map { abs($0-want) }.min() ?? 1) < (b.samples.map { abs($0-want) }.min() ?? 1)
-                } ?? media
+                if only != nil {
+                    let previous=p.shots.prefix(i).filter{$0.kind != .title}.compactMap { $0.source.flatMap { sources[$0]?.date } }.last
+                    let next=p.shots.dropFirst(i+1).filter{$0.kind != .title}.compactMap { $0.source.flatMap { sources[$0]?.date } }.first
+                    candidates=candidates.filter { media in
+                        (previous.map { media.date >= $0 } ?? true) && (next.map { media.date <= $0 } ?? true)
+                    }
+                } else {
+                    // Leave one source for each remaining plan.
+                    candidates=Array(candidates.prefix(pool.count-(pending.count-position-1)))
+                }
             }
-            var offset = Int.random(in:0...max(0,media.frames-needs))
-            if p.faces, let j = media.samples.indices.min(by:{ abs(media.samples[$0]-want) < abs(media.samples[$1]-want) }) {
-                offset = max(0,min(media.frames-needs,media.frames*(2*j+1)/10-needs/2))
+            if only != nil, let current=shot.source.flatMap({sources[$0]}) {
+                candidates.removeAll { sourceKey($0)==sourceKey(current) }
             }
-            if let g = shot.group, let (id,next) = groupSource[g], let m = sorted.first(where:{$0.id == id}) {
-                media = m; offset = min(next,max(0,m.frames-needs))
+            let fitting=candidates.filter { $0.frames >= needs }
+            if !fitting.isEmpty {candidates=fitting}
+            let framing=shot.scale == "Любой" ? ["Wide","Middle","Closeup"][i % 3] : shot.scale
+            let want:Double=framing == "Closeup" ? 0.5 : framing == "Middle" ? 0.2 : 0
+            func distance(_ media:Media)->Double {
+                media.samples.map { abs($0-want) }.min() ?? 1
             }
-            if p.chronological {
-                cursor = sorted.firstIndex(of:media) ?? cursor
-                offset = min(nextOffset[media.id] ?? 0,max(0,media.frames-needs))
-                nextOffset[media.id] = offset+needs
+            let choice:Media?
+            if p.faces {choice=candidates.min { distance($0)<distance($1) }}
+            else if p.chronological {choice=candidates.first}
+            else {choice=candidates.randomElement()}
+            guard let media=choice else {
+                throw Failure("Для замены нет другого свободного исходника в выбранном диапазоне. Добавьте видео или отключите хронологию.")
             }
-            if only != nil && media.id == shot.source && offset == shot.offset {
-                let last = max(0,media.frames-needs)
-                guard last > 0 else { throw Failure("В этом диапазоне нет другого фрагмента. Добавьте клип или отключите хронологию.") }
-                offset = offset < last/2 ? last : 0
+
+            // Stretch short clips and fit slightly longer clips in full. Trim longer takes.
+            let ratio=Double(media.frames)/Double(shot.frames)
+            shot.playbackRate = ratio < 1 ? max(0.5,ratio) : ratio <= 1.5 ? ratio : 1
+            shot.holdFrames=nil
+            shot.effects.removeAll { $0.name.contains("=bw") || $0.name.contains("speed") }
+            let maxOffset=max(0,media.frames-consumed(shot))
+            var offset=p.chronological ? 0 : Int.random(in:0...maxOffset)
+            if p.faces, let sample=media.samples.indices.min(by:{abs(media.samples[$0]-want)<abs(media.samples[$1]-want)}) {
+                offset=max(0,min(maxOffset,media.frames*(2*sample+1)/10-consumed(shot)/2))
             }
-            if let g = shot.group { groupSource[g] = (media.id,offset+needs) }
             if shot.source != media.id { shot.cropX=nil; shot.cropY=nil }
-            shot.source = media.id; shot.offset = offset
-            p.shots[i] = shot; previous = media.id
+            shot.source=media.id
+            shot.offset=offset
+            p.shots[i]=shot
+            if p.chronological && only == nil, let index=pool.firstIndex(where:{$0.id==media.id}) {
+                pool.removeFirst(index+1)
+            } else {
+                pool.removeAll { $0.id==media.id }
+            }
         }
         return p
     }

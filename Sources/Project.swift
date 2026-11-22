@@ -38,6 +38,8 @@ struct Shot: Identifiable, Codable, Equatable {
     var titleStyle: String?
     var cropX: Double?
     var cropY: Double?
+    var originalAudio: Bool?
+    var originalVolume: Double?
     var playbackRate: Double?
     var holdFrames: Int?
     var locked = false
@@ -49,13 +51,42 @@ struct Project: FileDocument, Codable, Equatable {
     static var readableContentTypes: [UTType] { [.rollProject] }
     var videos: [Media] = []
     var music: URL?
+    var importedAudio: [URL]?
+
+    var audioSources: [URL] {
+        let urls=importedAudio ?? []
+        if let music, !urls.contains(music) {return urls+[music]}
+        return urls
+    }
+
+    mutating func addAudio(_ urls:[URL]) {
+        guard !urls.isEmpty else{return}
+        var sources=audioSources
+        for url in urls where !sources.contains(url) {sources.append(url)}
+        importedAudio=sources
+        if music == nil {music=urls.first;musicStart=0}
+    }
+
+    mutating func removeAudio(_ url:URL) {
+        importedAudio=audioSources.filter {$0 != url}
+        if music == url {music=nil;musicStart=0}
+    }
     var musicStart = 0.0
     var musicVolume = 0.75
     var liveVolume = 1.0
-    var mode = "Своя музыка"
+    var originalAudioForAll: Bool?
+    var didAutoMontage: Bool?
+
+    func usesOriginalAudio(_ shot:Shot) -> Bool {
+        shot.kind != .title && (shot.originalAudio ?? (originalAudioForAll == true || shot.kind == .live))
+    }
+
+    func originalGain(_ shot:Shot) -> Double {
+        usesOriginalAudio(shot) ? liveVolume*(shot.originalVolume ?? 1) : 0
+    }
     var seconds = 20
     var density = "Средняя"
-    var chronological = false
+    var chronological = true
     var faces = false
     var author = ""
     var grade = "Оригинал"

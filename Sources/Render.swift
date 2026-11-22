@@ -17,7 +17,7 @@ extension Engine {
         guard let image = ctx.makeImage(), let data = NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]) else { throw Failure("Ошибка записи титров") }
         try data.write(to:url)
     }
-    static func render(_ p: Project, to dest: URL, preview: Bool, xml: Bool = false, progress: (Int,Int)->Void) throws {
+    static func render(_ p: Project, to dest: URL, preview: Bool, progress: (Int,Int)->Void) throws {
         guard !p.shots.isEmpty else { throw Failure("Сначала создайте монтаж") }
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
@@ -32,6 +32,7 @@ extension Engine {
             try Task.checkCancellation()
             progress(i,p.shots.count+1)
             var args: [String], liveAudio: URL?
+            let originalGain=p.originalGain(s)
             var rate = speed(s)
             var hold = min(s.frames-1,max(0,s.holdFrames ?? 0))
             if s.kind == .title {
@@ -52,8 +53,10 @@ extension Engine {
                         hold = max(hold,s.frames-Int(available/rate))
                     }
                 }
-                if s.kind == .live && m.audio && p.liveVolume > 0 {
-                    liveAudio = try extractLiveAudio(m.url,offset:s.offset,frames:s.frames,in:dir)
+                if m.audio && originalGain > 0 && rate > 0 {
+                    let movingFrames=max(1,s.frames-hold)
+                    let sourceFrames=min(max(1,m.frames-s.offset),max(1,Int(ceil(Double(movingFrames)*rate))))
+                    liveAudio = try extractLiveAudio(m.url,offset:s.offset,frames:sourceFrames,in:dir)
                 }
             }
             if let liveAudio { args += ["-i",liveAudio.path] }
@@ -103,23 +106,24 @@ extension Engine {
             }
             cursor += s.frames
             let name = String(format:"part%05d.mov",i)
-            args += ["-map","0:v:0","-map","1:a:0","-vf",filters.joined(separator:","),"-af","aresample=48000,apad,atrim=duration=\(sec(s.frames)),asetpts=PTS-STARTPTS","-ac","2","-c:a","pcm_s16le","-c:v","libx264","-preset",preview ? "ultrafast":"veryfast","-crf",preview ? "26":"18","-threads","4","-t",sec(s.frames),dir.appendingPathComponent(name).path]
+            var audioFilters=["aresample=48000"]
+            if liveAudio != nil {
+                if rate != 1 {audioFilters.append("atempo=\(rate)")}
+                audioFilters += ["atrim=duration=\(sec(max(1,s.frames-hold)))","volume=\(originalGain)"]
+            }
+            audioFilters += ["apad","atrim=duration=\(sec(s.frames))","asetpts=PTS-STARTPTS"]
+            args += ["-map","0:v:0","-map","1:a:0","-vf",filters.joined(separator:","),"-af",audioFilters.joined(separator:","),"-ac","2","-c:a","pcm_s16le","-c:v","libx264","-preset",preview ? "ultrafast":"veryfast","-crf",preview ? "26":"18","-threads","4","-t",sec(s.frames),dir.appendingPathComponent(name).path]
             _ = try ff(args)
             entries.append("file '\(name)'")
         }
         try Task.checkCancellation()
         progress(p.shots.count,p.shots.count+1)
-        if xml {
-            try writeXML(p, parts:dir, to:dest)
-            progress(p.shots.count+1,p.shots.count+1)
-            return
-        }
         let list = dir.appendingPathComponent("list.txt")
         try (entries.joined(separator:"\n")+"\n").write(to:list,atomically:true,encoding:.utf8)
         var mix = ["-f","concat","-safe","1","-i",list.path]
         if let music = p.music {
-            mix += ["-ss","\(p.musicStart)","-i",music.path,"-filter_complex","[0:a]volume=\(p.liveVolume)[live];[1:a]volume=\(p.musicVolume)[bed];[live][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1,\(audioEdges(total))[a]","-map","0:v","-map","[a]"]
-        } else { mix += ["-map","0:v","-map","0:a","-af","volume=\(p.liveVolume),\(audioEdges(total))"] }
+            mix += ["-ss","\(p.musicStart)","-i",music.path,"-filter_complex","[1:a]volume=\(p.musicVolume)[bed];[0:a][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1,\(audioEdges(total))[a]","-map","0:v","-map","[a]"]
+        } else { mix += ["-map","0:v","-map","0:a","-af",audioEdges(total)] }
         let staging = dest.deletingLastPathComponent().appendingPathComponent(".roll-\(UUID().uuidString).mp4")
         defer { try? fm.removeItem(at:staging) }
         _ = try ff(mix + ["-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","-t",sec(p.frames),staging.path])
