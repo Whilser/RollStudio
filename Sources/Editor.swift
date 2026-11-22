@@ -14,6 +14,7 @@ struct Editor: View {
     @Binding var project: Project
     @ViewState private var selected: UUID?
     @ViewState private var filmSettingsExpanded = true
+    @ViewState private var soundExpanded = true
     @ViewState private var player: AVPlayer?
     @ViewState private var timeObserver: Any?
     @ViewState private var playingShot: UUID?
@@ -65,7 +66,6 @@ struct Editor: View {
                         Text(timecode(project.frames)).font(.system(.title3,design:.monospaced))
                     }.padding(10)
                 }.frame(minWidth:330,maxWidth:.infinity)
-                VStack(spacing:0) {
                 ScrollViewReader { inspectorScroll in
                 ScrollView { VStack(alignment:.leading,spacing:14) {
                     DisclosureGroup("Параметры фильма",isExpanded:$filmSettingsExpanded) {
@@ -102,6 +102,9 @@ struct Editor: View {
                                 Picker("Экспорт",selection:$project.width) { Text("1080p").tag(1920); Text("720p").tag(1280); Text("360p").tag(640) }
                                 SettingHelp(message:"Разрешение файла MP4. При 1080p горизонтальный фильм — 1920×1080, вертикальный — 1080×1920. Предпросмотр имеет отдельное разрешение.")
                             }
+                            DisclosureGroup("Звук",isExpanded:$soundExpanded) {
+                                soundControls.padding(.top,6)
+                            }
                         }.padding(.top,8)
                     }
                     if let i = index { Divider(); inspector(i).id(project.shots[i].id) }
@@ -109,9 +112,6 @@ struct Editor: View {
                 .onChange(of:filmSettingsExpanded) { _,expanded in
                     if !expanded, let selected {inspectorScroll.scrollTo(selected,anchor:.top)}
                 }
-                }
-                    Divider()
-                    soundControls.padding(14)
                 }.frame(minWidth:240,idealWidth:270,maxWidth:320)
             }
             Divider()
@@ -192,7 +192,6 @@ struct Editor: View {
     }
     private var soundControls: some View {
         VStack(alignment:.leading,spacing:8) {
-            Text("Звук").font(.headline)
             VolumeSlider(label:"Музыка",volume:$project.musicVolume)
             Picker("Оригинальный звук",selection:Binding(
                 get:{project.originalAudioForAll == true},
