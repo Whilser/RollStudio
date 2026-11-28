@@ -251,3 +251,42 @@ private struct WaveSelection: Equatable {
     let length: Int
     let loaded: Bool
 }
+
+/// Seconds stay editable while the project retains frame-accurate timing.
+struct TransitionDurationField: View {
+    static let width: CGFloat = 74
+    @Binding var frames: Int
+    let limit: Int
+    let label: String
+    @PanelState private var hovered = false
+    @FocusState private var focused: Bool
+
+    private var seconds: Binding<Double> {
+        Binding(get:{Double(frames)/30},set:{value in
+            guard value.isFinite else{return}
+            frames=Int((min(Double(limit)/30,max(2.0/30,value))*30).rounded())
+        })
+    }
+
+    var body: some View {
+        HStack(spacing:2) {
+            TextField(label,value:seconds,format:.number.precision(.fractionLength(2)))
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .focused($focused)
+                .accessibilityLabel(label)
+            Text("с").foregroundStyle(.secondary)
+            Stepper(label,value:$frames,in:2...limit)
+                .labelsHidden()
+                .controlSize(.mini)
+                .opacity(hovered || focused ? 1 : 0)
+                .accessibilityLabel(label)
+        }
+        .padding(.horizontal,5)
+        .frame(width:Self.width,height:26)
+        .background(.quaternary,in:RoundedRectangle(cornerRadius:5))
+        .onHover {hovered=$0}
+        .help("Длительность в секундах; стрелки изменяют её на один кадр")
+    }
+}

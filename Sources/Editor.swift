@@ -145,21 +145,20 @@ struct Editor: View {
                 .onChange(of:filmSettingsExpanded) { _,expanded in
                     if !expanded, let selected {inspectorScroll.scrollTo(selected,anchor:.top)}
                 }
-                }.frame(minWidth:240,idealWidth:270,maxWidth:320)
+                }.frame(minWidth:300,idealWidth:300,maxWidth:320)
             }
             Divider()
             VStack(alignment:.leading,spacing:10) {
-                HStack {
-                    Text("Монтажная шкала").font(.headline)
-                    Text("30 кадр/с").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Выбрать отрезок…") {
-                        if let selected {openShotRange(selected)}
-                    }.disabled(index.flatMap { sourceForRange(project.shots[$0]) } == nil)
-                    Button("Пересобрать участок…"){panel = .range}.disabled(project.shots.isEmpty)
-                    Button("Обновить кадры"){refresh()}.disabled(project.shots.isEmpty)
-                    Menu("Добавить блок") { ForEach(Kind.allCases,id:\.self) { k in Button(k.rawValue){insert(k)} } }
-                        .fixedSize()
+                ViewThatFits(in:.horizontal) {
+                    HStack {
+                        timelineHeading
+                        Spacer(minLength:12)
+                        timelineActions
+                    }
+                    VStack(alignment:.leading,spacing:8) {
+                        timelineHeading
+                        timelineActions
+                    }
                 }
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -494,18 +493,47 @@ struct Editor: View {
         }
         Text("Длина \(timecode(project.shots[i].frames)) · максимум \(timecode(maxDuration(i)))")
             .font(.caption).foregroundStyle(.secondary)
-        if project.shots[i].kind != .title {
-            Button("Заменить фрагмент") { refresh(only:project.shots[i].id) }.disabled(project.shots[i].locked)
+        Divider().padding(.top,4)
+        VStack(alignment:.leading,spacing:12) {
+            transitionControl(i,incoming:true)
+            transitionControl(i,incoming:false)
         }
-        transitionControl(i,incoming:true)
-        transitionControl(i,incoming:false)
-        Toggle("Зафиксировать блок",isOn:b.locked)
-        HStack {
-            Button { project.shots.swapAt(i,i-1) } label:{Image(systemName:"arrow.left")}.disabled(i==0)
-            Button { project.shots.swapAt(i,i+1) } label:{Image(systemName:"arrow.right")}.disabled(i+1==project.shots.count)
-            Button { deleteShot(i) } label:{Image(systemName:"trash")}
-        }
+        Divider()
+        VStack(alignment:.leading,spacing:14) {
+            Toggle("Зафиксировать блок",isOn:b.locked)
+            HStack {
+                Button { project.shots.swapAt(i,i-1) } label:{Image(systemName:"arrow.left")}.disabled(i==0)
+                Button { project.shots.swapAt(i,i+1) } label:{Image(systemName:"arrow.right")}.disabled(i+1==project.shots.count)
+                Button { deleteShot(i) } label:{Image(systemName:"trash")}
+            }
+        }.padding(.top,6)
     }
+
+    private var timelineHeading: some View {
+        HStack(spacing:8) {
+            Text("Монтажная шкала").font(.headline)
+            Text("30 кадр/с").foregroundStyle(.secondary)
+        }.fixedSize(horizontal:true,vertical:false)
+    }
+
+    private var timelineActions: some View {
+        let shot=index.map {project.shots[$0]}
+        let canReplace=shot.map { $0.kind != .title && !$0.locked } ?? false
+        return HStack {
+            Button("Заменить фрагмент") {
+                if canReplace,let shot {refresh(only:shot.id)}
+            }.disabled(!canReplace)
+            Button("Выбрать отрезок…") {
+                if let shot {openShotRange(shot.id)}
+            }.disabled(shot.flatMap(sourceForRange) == nil)
+            Button("Пересобрать участок…"){panel = .range}.disabled(project.shots.isEmpty)
+            Button("Обновить кадры"){refresh()}.disabled(project.shots.isEmpty)
+            Menu("Добавить блок") {
+                ForEach(Kind.allCases,id:\.self) { kind in Button(kind.rawValue){insert(kind)} }
+            }
+        }.fixedSize(horizontal:true,vertical:false)
+    }
+
     func changeFormat(_ vertical:Bool) {
         let excluded=excludedSources
         var p=project
@@ -805,50 +833,75 @@ struct Editor: View {
         let displayed=project.displayedTransition(for:index,incoming:incoming)
         let limit=project.transitionLimit(at:boundary,style:displayed?.style)
         let zoomLimit=project.transitionLimit(at:boundary,style:.zoomCut)
+        let length=max(2,min(limit,displayed?.frames ?? 2))
+        let hasTiming=displayed != nil && limit>=2
 
-        Picker(label,selection:Binding(
-            get:{project.displayedTransition(for:index,incoming:incoming)?.style},
-            set:{ style in
-                if style == .zoomCut {
-                    guard zoomLimit>=2 else{return}
-                    let frames=min(zoomLimit,CutZoom.defaultFrames)
-                    updateTransition(CutTransition(style:.zoomCut,frames:frames),at:boundary)
-                } else {
+        HStack(spacing:6) {
+            HStack(spacing:2) {
+                if !incoming { Rectangle().frame(width:1,height:10) }
+                Image(systemName:"arrow.right")
+                if incoming { Rectangle().frame(width:1,height:10) }
+            }
+            .foregroundStyle(.secondary)
+            .frame(width:20,height:26)
+            .help(label)
+            .accessibilityHidden(true)
+
+            Picker(label,selection:Binding(
+                get:{project.displayedTransition(for:index,incoming:incoming)?.style},
+                set:{style in
+                    guard let style else {
+                        updateTransition(nil,at:boundary)
+                        return
+                    }
                     let maximum=project.transitionLimit(at:boundary,style:style)
-                    guard style == nil || maximum>=2 else{return}
-                    let frames=max(2,min(maximum,displayed?.frames ?? 15))
-                    updateTransition(style.map {CutTransition(style:$0,frames:frames)},at:boundary)
+                    guard maximum>=2 else{return}
+                    let preferred=style == .zoomCut ? CutZoom.defaultFrames : (displayed?.frames ?? 15)
+                    updateTransition(CutTransition(style:style,frames:min(maximum,preferred)),at:boundary)
+                }
+            )) {
+                Text("Срез").tag(nil as CutStyle?)
+                ForEach(CutStyle.allCases,id:\.self) { style in
+                    Text(style.label).tag(Optional(style))
+                        .disabled(project.transitionLimit(at:boundary,style:style)<2)
                 }
             }
-        )) {
-            Text("Срез").tag(nil as CutStyle?)
-            ForEach(CutStyle.allCases,id:\.self) { style in
-                Text(style.label).tag(Optional(style))
-                    .disabled(project.transitionLimit(at:boundary,style:style)<2)
-            }
-        }.disabled(max(limit,zoomLimit)<2)
+            .labelsHidden()
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .help("\(label): \(displayed?.style.label ?? "Срез")")
+            .disabled(max(limit,zoomLimit)<2)
 
-        if let effect=displayed,limit>=2 {
-            let length=max(2,min(limit,effect.frames))
-            HStack {
-                Stepper(value:Binding(get:{length},set:{frames in
+            if hasTiming {
+                TransitionDurationField(frames:Binding(get:{length},set:{frames in
+                    guard let effect=project.displayedTransition(for:index,incoming:incoming) else{return}
                     updateTransition(CutTransition(style:effect.style,frames:frames),at:boundary)
-                }),in:2...limit) {
-                    Text("\(Double(length)/30,format:.number.precision(.fractionLength(2))) с")
-                        .monospacedDigit()
-                }
-                .accessibilityLabel("Длительность — \(label.lowercased())")
+                }),limit:max(2,limit),label:"Длительность — \(label.lowercased())")
+
                 Button {
+                    guard let effect=project.displayedTransition(for:index,incoming:incoming) else{return}
                     let frame=project.shots.prefix(boundary).reduce(0){$0+$1.frames}
                     let lead=boundary==project.shots.count || effect.style == .zoomCut ? length : 0
                     let start=max(0,frame-lead-45)
                     let end=min(project.frames,frame+length+45)
                     prepareLivePreview(range:start..<end)
-                } label:{Image(systemName:"play.fill")}
-                    .help("Смотреть: \(label.lowercased())")
-                    .accessibilityLabel("Смотреть: \(label.lowercased())")
+                } label:{
+                    Image(systemName:"play.fill")
+                        .font(.system(size:10,weight:.semibold))
+                        .frame(width:26,height:26)
+                        .background(.quaternary,in:RoundedRectangle(cornerRadius:5))
+                }
+                .buttonStyle(.plain)
+                .help("Смотреть: \(label.lowercased())")
+                .accessibilityLabel("Смотреть: \(label.lowercased())")
+            } else {
+                Text("—")
+                    .foregroundStyle(.secondary)
+                    .frame(width:TransitionDurationField.width,height:26)
+                    .accessibilityLabel("Длительность не применяется")
+                Color.clear.frame(width:26,height:26)
+                    .accessibilityHidden(true)
             }
-        }
+        }.font(.system(size:12))
     }
 
     private func updateTransition(_ transition:CutTransition?,at boundary:Int) {
