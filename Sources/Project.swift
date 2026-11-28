@@ -183,6 +183,18 @@ struct Project: FileDocument, Codable, Equatable {
     var shots: [Shot] = []
     var endingTransition: CutTransition?
     var frames: Int { shots.reduce(0) { $0 + $1.frames } }
+    func musicFrames(duration:Double,limit:Int) -> Int {
+        guard duration.isFinite,musicStart.isFinite,limit>0 else{return 0}
+        let available=max(0,(duration-musicStart)*30)
+        return Int(min(Double(limit),max(0,ceil(available-0.000001))))
+    }
+
+    func musicTailFrames(duration:Double) -> Int {
+        guard !shots.isEmpty,music != nil,musicVolume>0 else{return 0}
+        let gap=musicFrames(duration:duration,limit:seconds*30)-frames
+        return (1...90).contains(gap) ? gap : 0
+    }
+
     func transitionLimit(at boundary:Int,style:CutStyle?=nil) -> Int {
         guard !shots.isEmpty,(0...shots.count).contains(boundary) else{return 0}
         if shots.count==1 {return min(60,shots[0].frames,max(2,shots[0].frames/2))}

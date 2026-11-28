@@ -30,6 +30,15 @@ enum Engine {
     static func ff(_ args: [String]) throws -> Data {
         try run("ffmpeg", ["-nostdin","-hide_banner","-loglevel","error","-y"] + args)
     }
+    static func musicDuration(_ url:URL) throws -> Double? {
+        let data=try run("ffprobe",["-v","error","-select_streams","a:0","-show_entries",
+                                  "stream=duration:format=duration","-of","json",url.path])
+        let result=try JSONSerialization.jsonObject(with:data) as? [String:Any]
+        guard let stream=(result?["streams"] as? [[String:Any]])?.first else{return nil}
+        let format=result?["format"] as? [String:Any]
+        return Double(stream["duration"] as? String ?? "") ?? Double(format?["duration"] as? String ?? "")
+    }
+
     static func inspect(_ url: URL, faces: Bool = false) throws -> Media {
         let data = try run("ffprobe", ["-v","error","-show_entries","stream=codec_type,duration,width,height,sample_aspect_ratio:stream_side_data=rotation:format=duration:format_tags=creation_time","-of","json",url.path])
         let info = try JSONSerialization.jsonObject(with: data) as? [String:Any]
@@ -363,34 +372,55 @@ enum Engine {
         max(0,min(media.frames,shot.sourceEnd ?? media.frames)-shot.offset)
     }
 
+    static let selectableSpeeds=0.01...4.0
+
+    static func speedChangeLength(_ shot:Shot,media:Media,rate:Double) -> Int? {
+        guard !shot.locked,shot.kind != .title,selectableSpeeds.contains(rate) else{return nil}
+        let available=sourceFramesLeft(shot,media:media)
+        guard available>0 else{return nil}
+        let length=Int(min(Double(shot.frames),(Double(available)/rate+0.000001).rounded(.down)))
+        return length>=1 ? length : nil
+    }
+
+    static func changeSpeed(_ id:UUID,to rate:Double,in project:inout Project) -> Bool {
+        guard let index=project.shots.firstIndex(where:{$0.id==id}) else{return false}
+        var shot=project.shots[index]
+        guard let media=project.videos.first(where:{$0.id==shot.source}),
+              let length=speedChangeLength(shot,media:media,rate:rate) else{return false}
+        let motion=playback(shot,available:sourceFramesLeft(shot,media:media))
+        guard abs(motion.rate-rate)>0.000001 || motion.hold>0 else{return false}
+        shot.playbackRate=rate
+        shot.holdFrames=nil
+        shot.effects.removeAll {$0.name.contains("speed")}
+        resizeShot(&shot,to:length)
+        project.shots[index]=shot
+        return true
+    }
+
+    static func resizeShot(_ shot:inout Shot,to length:Int) {
+        let change=length-shot.frames
+        guard change != 0 else{return}
+        shot.frames=length
+        if let hold=shot.holdFrames {shot.holdFrames=min(hold,length-1)}
+        shot.effects=shot.effects.compactMap { original in
+            var effect=original
+            if effect.name.contains("-out"),effect.start>=0 {effect.start=max(0,effect.start+change)}
+            effect.frames=min(effect.frames,length-effect.start)
+            return effect.frames>0 ? effect:nil
+        }
+    }
+
     static func rollLimits(after index:Int,in project:Project) -> ClosedRange<Int> {
         guard project.shots.indices.contains(index),project.shots.indices.contains(index+1) else{return 0...0}
         let left=project.shots[index], right=project.shots[index+1]
         guard !left.locked,!right.locked else{return 0...0}
-        var lower=max(1-left.frames,right.frames-108000)
-        var upper=min(right.frames-1,108000-left.frames)
-        if left.kind != .title {
-            guard let media=project.videos.first(where:{$0.id==left.source}) else{return 0...0}
-            let available=sourceFramesLeft(left,media:media)
-            guard available > 0 else{return 0...0}
-            let motion=playback(left,available:available)
-            if motion.rate > 0 {
-                let capacity=Int(min(108000,(Double(available)/motion.rate+0.000001).rounded(.down)))
-                upper=min(upper,max(0,capacity+motion.hold-left.frames))
-            }
+        for shot in [left,right] where shot.kind != .title {
+            guard let media=project.videos.first(where:{$0.id==shot.source}),
+                  sourceFramesLeft(shot,media:media)>0 else{return 0...0}
         }
-        if right.kind != .title {
-            guard let media=project.videos.first(where:{$0.id==right.source}) else{return 0...0}
-            let available=sourceFramesLeft(right,media:media)
-            guard available > 0 else{return 0...0}
-            let motion=playback(right,available:available)
-            if motion.rate > 0 {
-                let lead=Int(min(108000,(Double(right.offset)/motion.rate+0.000001).rounded(.down)))
-                lower=max(lower,-lead)
-                upper=min(upper,right.frames-motion.hold-1)
-            }
-        }
-        return lower...upper
+        let lower=max(1-left.frames,right.frames-108000)
+        let upper=min(right.frames-1,108000-left.frames)
+        return lower<=0 && upper>=0 ? lower...upper : 0...0
     }
 
     static func rollCut(after index:Int, by requested:Int, in project:inout Project) -> Bool {
@@ -399,30 +429,45 @@ enum Engine {
         guard shift != 0 else{return false}
         for (i,change) in [(index,shift),(index+1,-shift)] {
             var shot=project.shots[i]
-            var hold=0
-            if shot.kind != .title, let media=project.videos.first(where:{$0.id==shot.source}) {
-                let motion=playback(shot,available:sourceFramesLeft(shot,media:media))
-                shot.playbackRate=motion.rate
-                hold=motion.hold
-                if i == index+1 {
-                    shot.offset += Int((Double(shift)*motion.rate).rounded(.down))
-                } else if shift < 0 {
-                    hold=max(0,hold+shift)
-                }
+            let newLength=shot.frames+change
+            if shot.kind != .title,let media=project.videos.first(where:{$0.id==shot.source}) {
+                retimeRolledShot(&shot,media:media,newLength:newLength,atStart:i==index+1)
             }
-            shot.frames += change
-            shot.holdFrames=hold == 0 ? nil : min(hold,shot.frames-1)
-            shot.effects=shot.effects.compactMap { original in
-                var effect=original
-                if effect.name.contains("-out"),effect.start >= 0 {
-                    effect.start=max(0,effect.start+change)
-                }
-                effect.frames=min(effect.frames,shot.frames-effect.start)
-                return effect.frames > 0 ? effect:nil
-            }
+            resizeShot(&shot,to:newLength)
             project.shots[i]=shot
         }
         return true
+    }
+
+    private static func retimeRolledShot(_ shot:inout Shot,media:Media,newLength:Int,atStart:Bool) {
+        let change=newLength-shot.frames
+        let available=sourceFramesLeft(shot,media:media)
+        let motion=playback(shot,available:available)
+        var hold=motion.hold
+        var rate=motion.rate
+        if rate>0 {
+            let span=sourceSpan(shot,media:media)
+            if atStart,change<0 {
+                let advance=min(span-1,Int((Double(-change)*rate).rounded(.down)))
+                shot.offset += advance
+                if newLength<=hold {
+                    rate=0
+                    hold=0
+                }
+            } else if atStart,change>0 {
+                // Extend towards the start of the source, then stretch the
+                // same source interval if the requested lead is longer.
+                let lead=min(shot.offset,Int((Double(change)*rate).rounded(.down)))
+                shot.offset -= lead
+                rate=min(rate,Double(span+lead)/Double(newLength-hold))
+            } else if change<0 {
+                hold=max(0,hold+change)
+            } else {
+                rate=min(rate,Double(available)/Double(newLength-hold))
+            }
+        }
+        shot.playbackRate=rate
+        shot.holdFrames=hold == 0 ? nil : min(hold,newLength-1)
     }
 
     static func speed(_ s: Shot) -> Double {

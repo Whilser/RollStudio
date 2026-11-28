@@ -41,6 +41,7 @@ struct Editor: View {
     @ViewState private var playerStatusObserver: NSKeyValueObservation?
     @ViewState private var playingShot: UUID?
     @ViewState private var musicCuts: [Int] = []
+    @ViewState private var musicInfo: TimelineMusic?
     @ViewState private var previewURL: URL?
     @ViewState private var running: Task<Void,Never>?
     @ViewState private var preparingPreview = false
@@ -49,9 +50,19 @@ struct Editor: View {
     @ViewState private var progress = 0.0
     @ViewState private var isTarget = false
     private let gold = Color(red:1,green:0.76,blue:0.26)
+    private var musicDuration: Double? {
+        guard musicInfo?.url == project.music else{return nil}
+        return musicInfo?.duration
+    }
+    private var blackTailFrames: Int {
+        musicDuration.map {project.musicTailFrames(duration:$0)} ?? 0
+    }
+    private var timelineFrames: Int {project.frames+blackTailFrames}
     private var cutSettings: MusicCutSettings {
-        MusicCutSettings(url:project.music,start:project.musicStart,
-                         density:project.density,frames:project.music == nil ? 0 : max(project.seconds*30,project.frames))
+        let limit=max(project.seconds*30,project.frames)
+        let frames=musicDuration.map {project.musicFrames(duration:$0,limit:limit)} ?? limit
+        return MusicCutSettings(url:project.music,start:project.musicStart,
+                                density:project.density,frames:project.music == nil ? 0 : frames)
     }
     private var index: Int? { project.shots.firstIndex { $0.id == selected } }
     var body: some View {
@@ -87,16 +98,16 @@ struct Editor: View {
                         } }
                     }
                     HStack {
-                        Button { filmSettingsExpanded=false;prepareLivePreview() } label:{ Label("Предпросмотр",systemImage:"play.fill") }
+                        Button { filmSettingsExpanded=false;prepareLivePreview(fromStart:true) } label:{ Label("Предпросмотр",systemImage:"play.fill") }
                             .disabled(project.shots.isEmpty)
-                            .help("Предпросмотр и пауза — пробел. Точный просмотр с рендером доступен в контекстном меню.")
+                            .help("Смотреть с начала. Пробел — просмотр с выделенного кадра, пауза и продолжение.")
                             .contextMenu {
                                 Button("Точный предпросмотр с рендером"){render(true)}.disabled(project.shots.isEmpty)
                             }
                         Button { previewCut() } label:{Label("Склейка",systemImage:"scissors")}
                             .disabled(index == nil).help("Проиграть до трёх секунд с каждой стороны склейки выбранного плана")
                         Spacer()
-                        Text(timecode(project.frames)).font(.system(.title3,design:.monospaced))
+                        Text(timecode(timelineFrames)).font(.system(.title3,design:.monospaced))
                     }.padding(10)
                 }.frame(minWidth:330,maxWidth:.infinity)
                 ScrollViewReader { inspectorScroll in
@@ -246,22 +257,15 @@ struct Editor: View {
                                     }
                                     Button("Удалить"){deleteShot(i)}
                                 }
-                                .overlay(alignment:.trailing) {
-                                    let limits=Engine.rollLimits(after:i,in:project)
-                                    if limits != 0...0 {
-                                        let boundary=project.shots.prefix(i+1).reduce(0){$0+$1.frames}
-                                        let width=max(72,min(360,Double(s.frames)*0.95))
-                                        RollCutHandle(frame:boundary,pointsPerFrame:max(0.5,width/CGFloat(s.frames)),
-                                                      limits:limits,marks:musicCuts) { delta in
-                                            var updated=project
-                                            guard let current=updated.shots.firstIndex(where:{$0.id==s.id}),
-                                                  Engine.rollCut(after:current,by:delta,in:&updated) else{return}
-                                            applyEdit(updated,exclusions:excludedSources,name:"Передвинуть склейку")
-                                            selected=s.id
-                                        }
-                                    }
-                                }
+                                .overlay(alignment:.trailing) {rollHandle(for:s,boundary:i+1,leading:false)}
+                                .overlay(alignment:.leading) {rollHandle(for:s,boundary:i,leading:true)}
                             }
+                            if blackTailFrames>0 {
+                                Color.clear.frame(width:CGFloat(blackTailFrames)*0.95,height:0)
+                            }
+                        }
+                        .overlay(alignment:.trailing) {
+                            if blackTailFrames>0 {blackTailCard(blackTailFrames)}
                         }
                         .padding(.vertical,project.shots.isEmpty ? 0 : FilmStrip.edgeHeight)
                         .background {
@@ -351,7 +355,8 @@ struct Editor: View {
                 clearPreview()
             }
         }
-        .task(id:cutSettings) { await loadMusicCuts() }
+        .task(id:project.music) {await loadMusicDuration()}
+        .task(id:cutSettings) {await loadMusicCuts()}
         .task(id:project.videos.map(\.url)) { await checkMediaFiles() }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             Task {await checkMediaFiles()}
@@ -493,6 +498,7 @@ struct Editor: View {
         }
         Text("Длина \(timecode(project.shots[i].frames)) · максимум \(timecode(maxDuration(i)))")
             .font(.caption).foregroundStyle(.secondary)
+        speedControls(project.shots[i])
         Divider().padding(.top,4)
         VStack(alignment:.leading,spacing:12) {
             transitionControl(i,incoming:true)
@@ -507,6 +513,23 @@ struct Editor: View {
                 Button { deleteShot(i) } label:{Image(systemName:"trash")}
             }
         }.padding(.top,6)
+    }
+
+    @ViewBuilder private func rollHandle(for shot:Shot,boundary:Int,leading:Bool) -> some View {
+        let limits=Engine.rollLimits(after:boundary-1,in:project)
+        if limits != 0...0 {
+            let left=project.shots[boundary-1], right=project.shots[boundary]
+            let frame=project.shots.prefix(boundary).reduce(0){$0+$1.frames}
+            RollCutHandle(frame:frame,leftFrames:left.frames,rightFrames:right.frames,leading:leading,
+                          limits:limits,marks:musicCuts) { delta in
+                var updated=project
+                guard let current=updated.shots.firstIndex(where:{$0.id==shot.id}) else{return}
+                let previous=leading ? current-1 : current
+                guard Engine.rollCut(after:previous,by:delta,in:&updated) else{return}
+                applyEdit(updated,exclusions:excludedSources,name:"Передвинуть склейку")
+                selected=shot.id
+            }
+        }
     }
 
     private var timelineHeading: some View {
@@ -638,26 +661,34 @@ struct Editor: View {
         guard shot.kind != .title, let media=project.videos.first(where:{$0.id==shot.source}) else{return 108000}
         let available=max(1,min(media.frames,shot.sourceEnd ?? media.frames)-shot.offset)
         let rate=Engine.speed(shot)
-        if rate <= 0 {return min(108000,available)}
-        let motionFrames=Int(min(108000,(Double(available)/rate).rounded(.down)))
-        return max(1,min(available,motionFrames+max(0,shot.holdFrames ?? 0)))
+        if rate <= 0 {return 108000}
+        let motionFrames=Int(min(108000,(Double(available)/rate+0.000001).rounded(.down)))
+        return max(1,min(108000,motionFrames+max(0,shot.holdFrames ?? 0)))
     }
     private func resizeShot(_ i:Int,to requested:Int) {
         let length=max(1,min(maxDuration(i),requested))
-        var shot=project.shots[i]
-        let change=length-shot.frames
-        guard change != 0 else{return}
-        shot.frames=length
-        if let hold=shot.holdFrames {shot.holdFrames=min(hold,length-1)}
-        shot.effects=shot.effects.compactMap { effect in
-            var effect=effect
-            if effect.name.contains("-out"),effect.start >= 0 {
-                effect.start=max(0,effect.start+change)
+        guard length != project.shots[i].frames else{return}
+        var updated=project
+        Engine.resizeShot(&updated.shots[i],to:length)
+        project=updated
+    }
+
+    @ViewBuilder private func speedControls(_ shot:Shot) -> some View {
+        if shot.kind != .title,let media=project.videos.first(where:{$0.id==shot.source}) {
+            ShotSpeedControl(shot:shot,media:media,available:sourceForRange(shot) != nil) { rate in
+                var updated=project
+                guard Engine.changeSpeed(shot.id,to:rate,in:&updated) else{return}
+                applyEdit(updated,exclusions:excludedSources,name:"Изменить скорость")
+                selected=shot.id
             }
-            effect.frames=min(effect.frames,length-effect.start)
-            return effect.frames>0 ? effect:nil
         }
-        project.shots[i]=shot
+    }
+
+    private func loadMusicDuration() async {
+        guard let url=project.music else{musicInfo=nil;return}
+        let duration=await Task.detached(priority:.utility) {try? Engine.musicDuration(url)}.value
+        guard !Task.isCancelled,project.music==url else{return}
+        musicInfo=duration.map {TimelineMusic(url:url,duration:$0)}
     }
 
     private func loadMusicCuts() async {
@@ -722,6 +753,21 @@ struct Editor: View {
         return String(format:"%d:%02d",seconds/60,seconds%60)
     }
 
+    private func blackTailCard(_ frames:Int) -> some View {
+        let width=CGFloat(frames)*0.95
+        return RoundedRectangle(cornerRadius:3)
+            .fill(.black)
+            .overlay {
+                if width>=28 {
+                    Text(timelineDuration(frames)).font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width:width)
+            .help("Чёрный экран до конца музыки · \(timecode(frames))")
+            .accessibilityLabel("Чёрный экран до конца музыки")
+    }
+
     private var musicTrack: some View {
         let geometry = MusicTrackGeometry(shots:project.shots)
         let lastFrame=musicCuts.last ?? 0
@@ -755,7 +801,7 @@ struct Editor: View {
                     }
                     Rectangle().fill(gold).frame(width:1,height:20).offset(x:geometry.x(at:lastFrame))
                 }
-                .frame(width:max(geometry.x(at:lastFrame)+1,geometry.x(at:project.frames)),height:20,alignment:.topLeading)
+                .frame(width:max(geometry.x(at:lastFrame)+1,geometry.x(at:timelineFrames)),height:20,alignment:.topLeading)
             }
         }.padding(.vertical,5).frame(minWidth:300,alignment:.leading).background(Color.teal.opacity(0.25))
     }
@@ -882,7 +928,7 @@ struct Editor: View {
                     let frame=project.shots.prefix(boundary).reduce(0){$0+$1.frames}
                     let lead=boundary==project.shots.count || effect.style == .zoomCut ? length : 0
                     let start=max(0,frame-lead-45)
-                    let end=min(project.frames,frame+length+45)
+                    let end=min(timelineFrames,frame+length+45)
                     prepareLivePreview(range:start..<end)
                 } label:{
                     Image(systemName:"play.fill")
@@ -955,14 +1001,15 @@ struct Editor: View {
         liveRequest=nil
     }
 
-    private func prepareLivePreview(range:Range<Int>?=nil,autoplay:Bool=true,afterEdit:Bool=false) {
+    private func prepareLivePreview(range:Range<Int>?=nil,autoplay:Bool=true,afterEdit:Bool=false,fromStart:Bool=false) {
         guard running == nil,!project.shots.isEmpty else{return}
         let snapshot=project
+        func startFrame() -> Int {range?.lowerBound ?? (fromStart ? 0 : selectedStart(in:snapshot))}
         cancelLiveRequest()
         if let player,liveProject == snapshot {
             liveRange=range
             player.currentItem?.forwardPlaybackEndTime=range.map {LivePreview.time($0.upperBound)} ?? .invalid
-            seekPreview(player,to:range?.lowerBound ?? selectedStart(in:snapshot),autoplay:autoplay)
+            seekPreview(player,to:startFrame(),autoplay:autoplay)
             status=range == nil ? "Предпросмотр" : "Предпросмотр склейки"
             return
         }
@@ -981,12 +1028,12 @@ struct Editor: View {
             }
             do {
                 if afterEdit {try await Task.sleep(for:.milliseconds(120))}
-                let timeline=try await livePreview.makeComposition(snapshot,clock:Bundle.main.url(forResource:"PreviewClock",withExtension:"mp4"))
+                let timeline=try await livePreview.makeComposition(snapshot,clock:Bundle.main.url(forResource:"PreviewClock",withExtension:"mp4"),musicDuration:musicDuration)
                 try Task.checkCancellation()
                 guard liveRequest == request,project == snapshot else{return}
                 let item=timeline.playerItem()
                 item.forwardPlaybackEndTime=range.map {LivePreview.time($0.upperBound)} ?? .invalid
-                startPreview(item,shots:snapshot.shots,origin:0,at:range?.lowerBound ?? selectedStart(in:snapshot),autoplay:playWhenReady)
+                startPreview(item,shots:snapshot.shots,origin:0,at:startFrame(),autoplay:playWhenReady)
                 liveProject=snapshot
                 liveRange=range
                 status=range == nil ? "Предпросмотр" : "Предпросмотр склейки"
@@ -1017,7 +1064,7 @@ struct Editor: View {
     private func previewCut() {
         guard let i=index else{return}
         let boundary=project.shots.prefix(i+1).reduce(0){$0+$1.frames}
-        prepareLivePreview(range:max(0,boundary-90)..<min(project.frames,boundary+90))
+        prepareLivePreview(range:max(0,boundary-90)..<min(timelineFrames,boundary+90))
     }
     func render(_ preview:Bool,range:Range<Int>?=nil) {
         let p=project
@@ -1144,6 +1191,11 @@ private struct PreviewPreparation: View {
         .tint(tint)
         .accessibilityElement(children:.combine)
     }
+}
+
+private struct TimelineMusic {
+    let url: URL
+    let duration: Double
 }
 
 private struct MusicCutSettings: Equatable {

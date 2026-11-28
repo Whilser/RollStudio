@@ -46,9 +46,9 @@ actor LivePreview {
 
     private var sources:[URL:Source]=[:]
 
-    func makeComposition(_ project:Project,clock:URL?) async throws -> PreviewComposition {
+    func makeComposition(_ project:Project,clock:URL?,musicDuration:Double?=nil) async throws -> PreviewComposition {
         let urls=Set(project.videos.filter { media in project.shots.contains {$0.source==media.id && $0.kind != .title} }.map(\.url))
-        let needsClock=project.shots.contains {$0.kind == .title}
+        let needsClock=project.music != nil || project.shots.contains {$0.kind == .title}
         let requested=urls.union([project.music,needsClock ? clock:nil].compactMap{$0})
         sources=sources.filter { requested.contains($0.key) }
         let missing=requested.filter { sources[$0] == nil }
@@ -154,12 +154,32 @@ actor LivePreview {
             cursor += shot.frames
         }
 
-        if let url=project.music, project.musicVolume>0, let source=sources[url]?.audio {
+        let musicSource=project.music.flatMap {sources[$0]?.audio}
+        let duration=musicSource.map {musicDuration ?? $0.range.duration.seconds}
+        let blackFrames=duration.map {project.musicTailFrames(duration:$0)} ?? 0
+        let naturalMusicEnd=duration.map {$0-project.musicStart<=Double(project.seconds)+0.000001} ?? false
+        if blackFrames>0 {
+            guard let clock,let video=sources[clock]?.video else {throw Failure("Недоступен ресурс предпросмотра")}
+            let slice=CMTimeRange(start:video.range.start,duration:Self.time(1))
+            try Self.insert(slice,track:video.track,on:picture,at:Self.time(cursor),duration:Self.time(blackFrames))
+            let black=CIImage(color:.black).cropped(to:CGRect(x:0,y:0,width:width,height:height))
+            let layer=PreviewLayer(shot:Shot(kind:.title,frames:blackFrames),track:picture.trackID,transform:.identity,
+                                   still:black,freezeStart:nil)
+            instructions.append(PreviewInstruction(current:layer,from:cursor,total:project.frames,start:cursor,
+                                    length:blackFrames,project:project,cutZoom:CutZoom(),blackTail:true))
+            cursor += blackFrames
+        }
+
+        if project.musicVolume>0,let source=musicSource {
             let start=CMTimeAdd(source.range.start,Self.seconds(project.musicStart))
             let span=min(Self.time(cursor),CMTimeSubtract(source.range.end,start))
             if span > .zero {
                 try music.insertTimeRange(CMTimeRange(start:start,duration:span),of:source.track,at:.zero)
-                Self.applyGain(Float(project.musicVolume),to:musicMix,from:.zero,to:span,total:project.frames)
+                if blackFrames>0 && naturalMusicEnd {
+                    musicMix.setVolume(Float(project.musicVolume),at:.zero)
+                } else {
+                    Self.applyGain(Float(project.musicVolume),to:musicMix,from:.zero,to:span,total:cursor)
+                }
                 hasMusic=true
             }
         }
@@ -229,6 +249,7 @@ private final class PreviewInstruction: NSObject, AVVideoCompositionInstructionP
     let automaticOpening: Bool
     let automaticClosing: Bool
     let cutZoom: CutZoom
+    let blackTail: Bool
 
     let passthroughTrackID=kCMPersistentTrackID_Invalid
     let enablePostProcessing=true
@@ -238,13 +259,14 @@ private final class PreviewInstruction: NSObject, AVVideoCompositionInstructionP
     }
 
     init(current:PreviewLayer,from:Int,total:Int,start:Int,length:Int,project:Project,cutZoom:CutZoom,
-         previous:PreviewLayer?=nil,cut:CutTransition?=nil) {
+         previous:PreviewLayer?=nil,cut:CutTransition?=nil,blackTail:Bool=false) {
         self.current=current
         self.previous=previous
         self.cut=cut
         self.from=from
         self.total=total
         self.cutZoom=cutZoom
+        self.blackTail=blackTail
         vertical=project.vertical
         grade=project.grade
         opening=project.transition(at:0)
@@ -271,6 +293,11 @@ private final class PreviewCompositor: NSObject, AVVideoCompositing, @unchecked 
             return
         }
         let bounds=CGRect(origin:.zero,size:request.renderContext.size)
+        if instruction.blackTail {
+            context.render(CIImage(color:.black),to:output,bounds:bounds,colorSpace:outputSpace)
+            request.finish(withComposedVideoFrame:output)
+            return
+        }
         let frame=Int(CMTimeConvertScale(request.compositionTime,timescale:30,method:.roundHalfAwayFromZero).value)
         let local=max(0,frame-instruction.from)
         var image=picture(instruction.current,in:instruction,request:request,bounds:bounds,local:local)

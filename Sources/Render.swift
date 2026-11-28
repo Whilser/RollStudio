@@ -25,12 +25,19 @@ extension Engine {
     }
     static func render(_ p: Project, to dest: URL, preview: Bool, range: Range<Int>? = nil, progress: (Int,Int)->Void) throws {
         let filmFrames=p.frames
+        let musicDuration=p.music.flatMap {try? Self.musicDuration($0)}
+        let tailFrames=musicDuration.map {p.musicTailFrames(duration:$0)} ?? 0
+        let naturalMusicEnd=musicDuration.map {$0-p.musicStart<=Double(p.seconds)+0.000001} ?? false
+        let finalFrames=filmFrames+tailFrames
         let opening=p.transition(at:0), closing=p.transition(at:p.shots.count)
         let automaticOpening=p.configuredTransition(at:0) == nil
         let automaticClosing=p.configuredTransition(at:p.shots.count) == nil
         let firstFrame=range?.lowerBound ?? 0
+        let blackFrames=max(0,min(range?.upperBound ?? finalFrames,finalFrames)-max(firstFrame,filmFrames))
         let p=range.map { previewExcerpt(p,range:$0) } ?? p
-        guard !p.shots.isEmpty else { throw Failure("Сначала создайте монтаж") }
+        let outputFrames=p.frames+blackFrames
+        let steps=p.shots.count+(blackFrames>0 ? 1:0)+1
+        guard outputFrames>0 else { throw Failure("Сначала создайте монтаж") }
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
         defer { try? fm.removeItem(at:dir) }
@@ -43,7 +50,7 @@ extension Engine {
         var cursor = firstFrame
         for (i,s) in p.shots.enumerated() {
             try Task.checkCancellation()
-            progress(i,p.shots.count+1)
+            progress(i,steps)
             let input=try visualInput(s,in:p,dir:dir,name:"title",width:width,height:height)
             var args=input.args
             var liveAudio:URL?
@@ -131,6 +138,7 @@ extension Engine {
                 if rate != 1 {
                     var tempo=rate
                     while tempo < 0.5 {audioFilters.append("atempo=0.5");tempo /= 0.5}
+                    while tempo > 2 {audioFilters.append("atempo=2");tempo /= 2}
                     audioFilters.append("atempo=\(tempo)")
                 }
                 audioFilters += ["atrim=duration=\(sec(max(1,s.frames-hold)))","volume=\(originalGain)"]
@@ -141,14 +149,28 @@ extension Engine {
             entries.append("file '\(name)'")
         }
         try Task.checkCancellation()
-        progress(p.shots.count,p.shots.count+1)
+        if blackFrames>0 {
+            progress(entries.count,steps)
+            let name="music-tail.mov"
+            _ = try ff(["-f","lavfi","-i","color=black:s=\(width)x\(height):r=30",
+                        "-f","lavfi","-i","anullsrc=r=48000:cl=stereo",
+                        "-c:v","libx264","-pix_fmt","yuv420p",
+                        "-preset",preview ? "ultrafast":"veryfast","-crf",preview ? "26":"18",
+                        "-threads","4","-c:a","pcm_s16le","-t",sec(blackFrames),dir.appendingPathComponent(name).path])
+            entries.append("file '\(name)'")
+        }
+        try Task.checkCancellation()
+        progress(entries.count,steps)
         let list = dir.appendingPathComponent("list.txt")
         try (entries.joined(separator:"\n")+"\n").write(to:list,atomically:true,encoding:.utf8)
         var mix = ["-f","concat","-safe","1","-i",list.path]
-        let fadeLength=min(60,max(1,total/2))
-        let fadeOffset=total-fadeLength-firstFrame
-        let tail=fadeOffset >= 0 && fadeOffset < p.frames
-            ? "afade=t=out:st=\(sec(fadeOffset)):d=\(sec(fadeLength))" : "anull"
+        func audioFade(endingAt end:Int) -> String {
+            let length=min(60,max(1,end/2))
+            let offset=end-length-firstFrame
+            return offset>=0 && offset<outputFrames
+                ? "afade=t=out:st=\(sec(offset)):d=\(sec(length))" : "anull"
+        }
+        let tail=audioFade(endingAt:finalFrames)
         if let music = p.music {
             var volume="volume=\(p.musicVolume)"
             if p.duckMusicUnderSpeech != false,hasOriginalAudio,p.musicVolume>0 {
@@ -164,15 +186,20 @@ extension Engine {
                     throw Failure("Не удалось распознать речь. Отключите «Приглушать музыку под речь» в настройках звука и повторите. \(error.localizedDescription)")
                 }
             }
-            mix += ["-ss","\(p.musicStart)","-i",music.path,"-filter_complex","[1:a]\(volume)[bed];[0:a][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1,\(tail)[a]","-map","0:v","-map","[a]"]
+            let originalFade=tailFrames>0 ? audioFade(endingAt:filmFrames) : "anull"
+            let musicFade=tailFrames>0 && !naturalMusicEnd ? tail : "anull"
+            let mixFade=tailFrames>0 ? "anull" : tail
+            let mixFilter="[1:a]\(volume),\(musicFade)[bed];[0:a]\(originalFade)[original];" +
+                "[original][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1,\(mixFade)[a]"
+            mix += ["-ss","\(p.musicStart)","-i",music.path,"-filter_complex",mixFilter,"-map","0:v","-map","[a]"]
         } else { mix += ["-map","0:v","-map","0:a","-af",tail] }
         let staging = dest.deletingLastPathComponent().appendingPathComponent(".roll-\(UUID().uuidString).mp4")
         defer { try? fm.removeItem(at:staging) }
-        _ = try ff(mix + ["-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","-t",sec(p.frames),staging.path])
+        _ = try ff(mix + ["-c:v","copy","-c:a","aac","-b:a","192k","-movflags","+faststart","-t",sec(outputFrames),staging.path])
         try Task.checkCancellation()
         if fm.fileExists(atPath:dest.path) { _ = try fm.replaceItemAt(dest,withItemAt:staging) }
         else { try fm.moveItem(at:staging,to:dest) }
-        progress(p.shots.count+1,p.shots.count+1)
+        progress(steps,steps)
     }
     private static func zoomAtCutFilter(_ zoom:CutZoom,frames:Int,width:Int,height:Int) -> String {
         let enter=zoom.leading>0 ? "clip(1-on/\(max(1,zoom.leading-1)),0,1)" : "0"
