@@ -7,7 +7,7 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/RollStudio.app"
 mkdir -p "$app/Contents/MacOS"
 mkdir -p "$app/Contents/Resources"
-cp -R Resources/RollStudio.icns Resources/ru.lproj "$app/Contents/Resources/"
+cp -R Resources/PreviewClock.mp4 Resources/RollStudio.icns Resources/ru.lproj "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/Info.plist"
 xcrun swiftc -swift-version 5 -target arm64-apple-macos14.0 -module-cache-path "${TMPDIR:-/tmp}/roll-swift-cache" -O -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/RollStudio"
 codesign --force --sign - "$app"

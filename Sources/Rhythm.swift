@@ -1,6 +1,20 @@
 import Foundation
 
 enum Rhythm {
+    static func waveform(_ url:URL,seconds:Int) throws -> [Double] {
+        let pcm=try Engine.ff(["-i",url.path,"-t","\(seconds)","-vn","-ac","1","-ar","1000","-f","s16le","pipe:1"])
+        return try pcm.withUnsafeBytes { buffer in
+            let samples=buffer.bindMemory(to:Int16.self)
+            guard !samples.isEmpty else {throw Failure("В файле нет звука")}
+            let strideSize=max(1,(samples.count+511)/512)
+            let peaks=stride(from:0,to:samples.count,by:strideSize).map { start in
+                samples[start..<min(start+strideSize,samples.count)].map {abs(Int($0))}.max() ?? 0
+            }
+            let maximum=Double(max(1,peaks.max() ?? 1))
+            return peaks.map { Double($0)/maximum }
+        }
+    }
+
     // Per-frame attack envelope in three bands, followed by a tempo/phase search.
     // Keeping candidate beats in output frames avoids accumulating rounding error.
     static func grid(_ url:URL,start:Double,seconds:Int) throws -> [Int] {

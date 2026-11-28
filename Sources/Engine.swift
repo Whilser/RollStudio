@@ -94,7 +94,7 @@ enum Engine {
         return cuts
     }
 
-    static func generate(_ input: Project, keepTimeline: Bool = false, only: UUID? = nil) throws -> Project {
+    static func generate(_ input: Project, keepTimeline: Bool = false, only: UUID? = nil, range: ClosedRange<Int>? = nil, excludedSources: Set<URL> = []) throws -> Project {
         guard !input.videos.isEmpty else { throw Failure("Добавьте хотя бы один видеоклип") }
         var p = input
         try resolveDimensions(&p)
@@ -116,7 +116,11 @@ enum Engine {
             }
         }
 
-        let sources = Dictionary(uniqueKeysWithValues:p.eligible.map { ($0.id,$0) })
+        let allSources = Dictionary(uniqueKeysWithValues:p.eligible.map { ($0.id,$0) })
+        let eligible = p.eligible.filter {
+            !excludedSources.contains($0.url.resolvingSymlinksInPath().standardizedFileURL) && !usableRegions($0).isEmpty
+        }
+        let sources = Dictionary(uniqueKeysWithValues:eligible.map { ($0.id,$0) })
         func sourceKey(_ media:Media) -> URL {
             media.url.resolvingSymlinksInPath().standardizedFileURL
         }
@@ -124,10 +128,10 @@ enum Engine {
         var pending = [Int]()
         for i in p.shots.indices {
             let shot=p.shots[i]
-            if keepTimeline && (shot.locked || (only != nil && shot.id != only)) {
-                if shot.kind != .title, let media=sources[shot.source ?? UUID()] {
+            if keepTimeline && (shot.locked || (only != nil && shot.id != only) || range?.contains(i) == false) {
+                if shot.kind != .title, let media=allSources[shot.source ?? UUID()] {
                     let alreadyUsed = !reserved.insert(sourceKey(media)).inserted
-                    if alreadyUsed && only == nil {
+                    if alreadyUsed && only == nil && range == nil {
                         throw Failure("В закреплённых планах повторяется исходник «\(media.name)». Снимите одну из фиксаций.")
                     }
                 }
@@ -149,7 +153,7 @@ enum Engine {
         }
 
         var seen=reserved
-        let available=p.eligible.sorted { $0.date < $1.date }.filter { seen.insert(sourceKey($0)).inserted }
+        let available=eligible.sorted { $0.date < $1.date }.filter { seen.insert(sourceKey($0)).inserted }
         guard available.count >= pending.count else {
             throw Failure("Для монтажа без повторов нужно ещё \(pending.count-available.count) подходящих исходников. Добавьте видео, уменьшите длительность или выберите меньшую плотность склеек.")
         }
@@ -161,9 +165,11 @@ enum Engine {
             let needs=shot.frames
             var candidates=pool
             if p.chronological {
-                if only != nil {
-                    let previous=p.shots.prefix(i).filter{$0.kind != .title}.compactMap { $0.source.flatMap { sources[$0]?.date } }.last
-                    let next=p.shots.dropFirst(i+1).filter{$0.kind != .title}.compactMap { $0.source.flatMap { sources[$0]?.date } }.first
+                if only != nil || range != nil {
+                    let previous=p.shots.prefix(i).filter{$0.kind != .title}.compactMap { $0.source.flatMap { allSources[$0]?.date } }.last
+                    let next=p.shots.dropFirst(i+1).enumerated().filter { entry in
+                        entry.element.kind != .title && (range == nil || entry.element.locked || range?.contains(i+1+entry.offset) == false)
+                    }.map(\.element).compactMap { $0.source.flatMap { allSources[$0]?.date } }.first
                     candidates=candidates.filter { media in
                         (previous.map { media.date >= $0 } ?? true) && (next.map { media.date <= $0 } ?? true)
                     }
@@ -175,8 +181,20 @@ enum Engine {
             if only != nil, let current=shot.source.flatMap({sources[$0]}) {
                 candidates.removeAll { sourceKey($0)==sourceKey(current) }
             }
-            let fitting=candidates.filter { $0.frames >= needs }
-            if !fitting.isEmpty {candidates=fitting}
+            if range != nil {
+                if p.chronological {
+                    let remaining=pending.dropFirst(position+1).prefix { nextIndex in
+                        !p.shots[(i+1)..<nextIndex].contains { $0.locked && $0.kind != .title && $0.source != nil }
+                    }.count
+                    candidates=Array(candidates.prefix(max(0,candidates.count-remaining)))
+                }
+                if let current=shot.source.flatMap({allSources[$0]}) {
+                    let different=candidates.filter { sourceKey($0) != sourceKey(current) }
+                    if !different.isEmpty {candidates=different}
+                }
+            }
+            let fitting=candidates.filter { usableRegions($0).contains { $0.count >= needs } }
+            if !fitting.isEmpty && !(range != nil && p.chronological) {candidates=fitting}
             let framing=shot.scale == "Любой" ? ["Wide","Middle","Closeup"][i % 3] : shot.scale
             let want:Double=framing == "Closeup" ? 0.5 : framing == "Middle" ? 0.2 : 0
             func distance(_ media:Media)->Double {
@@ -190,15 +208,27 @@ enum Engine {
                 throw Failure("Для замены нет другого свободного исходника в выбранном диапазоне. Добавьте видео или отключите хронологию.")
             }
 
-            // Stretch short clips and fit slightly longer clips in full. Trim longer takes.
-            let ratio=Double(media.frames)/Double(shot.frames)
+            let regions=usableRegions(media)
+            let fittingRegions=regions.filter { $0.count >= needs }
+            let usable=fittingRegions.isEmpty ? regions : fittingRegions
+            let favorites=(media.regions ?? []).filter(\.favorite)
+            let preferred=regions.flatMap { region in
+                favorites.compactMap { mark -> Range<Int>? in
+                    let start=max(region.lowerBound,mark.start), end=min(region.upperBound,mark.end)
+                    return end>start ? start..<end : nil
+                }
+            }
+            let region=(preferred.isEmpty ? usable : preferred).max(by:{$0.count<$1.count})!
+            let ratio=Double(region.count)/Double(shot.frames)
             shot.playbackRate = ratio < 1 ? max(0.5,ratio) : ratio <= 1.5 ? ratio : 1
-            shot.holdFrames=nil
-            shot.effects.removeAll { $0.name.contains("=bw") || $0.name.contains("speed") }
-            let maxOffset=max(0,media.frames-consumed(shot))
-            var offset=p.chronological ? 0 : Int.random(in:0...maxOffset)
+            let moving=max(1,Int((Double(region.count)/speed(shot)).rounded(.down)))
+            shot.holdFrames=max(0,shot.frames-moving)
+            shot.sourceEnd=media.regions?.isEmpty == false ? region.upperBound : nil
+            shot.effects.removeAll { (range == nil && $0.name.contains("=bw")) || $0.name.contains("speed") }
+            let maxOffset=max(region.lowerBound,region.upperBound-consumed(shot))
+            var offset=p.chronological ? region.lowerBound : Int.random(in:region.lowerBound...maxOffset)
             if p.faces, let sample=media.samples.indices.min(by:{abs(media.samples[$0]-want)<abs(media.samples[$1]-want)}) {
-                offset=max(0,min(maxOffset,media.frames*(2*sample+1)/10-consumed(shot)/2))
+                offset=max(region.lowerBound,min(maxOffset,media.frames*(2*sample+1)/10-consumed(shot)/2))
             }
             if shot.source != media.id { shot.cropX=nil; shot.cropY=nil }
             shot.source=media.id
@@ -212,6 +242,189 @@ enum Engine {
         }
         return p
     }
+    static func usableRegions(_ media:Media) -> [Range<Int>] {
+        let skipped=(media.regions ?? []).filter { !$0.favorite }.sorted { $0.start < $1.start }
+        var result:[Range<Int>]=[]
+        var cursor=0
+        for region in skipped {
+            let start=min(media.frames,max(cursor,region.start))
+            let end=min(media.frames,max(start,region.end))
+            guard end > start else {continue}
+            if start > cursor {result.append(cursor..<start)}
+            cursor=end
+        }
+        if cursor < media.frames {result.append(cursor..<media.frames)}
+        return result
+    }
+
+    static func replaceShot(_ id:UUID, with media:Media, in project:inout Project) -> Bool {
+        guard let index=project.shots.firstIndex(where:{$0.id==id}),
+              !project.shots[index].locked, project.shots[index].kind != .title,
+              media.frames > 0 else{return false}
+        var shot=project.shots[index]
+        shot.source=media.id
+        shot.offset=0
+        shot.cropX=nil
+        shot.cropY=nil
+        shot.sourceEnd=nil
+        shot.playbackRate=min(1,Double(media.frames)/Double(shot.frames))
+        shot.holdFrames=nil
+        shot.effects.removeAll { $0.name.contains("speed") }
+        project.shots[index]=shot
+        return true
+    }
+
+    /// Preserve film time when deleting a plan. The first plan lends its time to the next.
+    @discardableResult
+    static func deleteShot(_ index:Int, from project:inout Project) -> URL? {
+        guard project.shots.indices.contains(index) else {return nil}
+        let removed=project.shots.remove(at:index)
+        let excluded=removed.kind == .title ? nil : project.videos.first(where:{$0.id==removed.source})?.url
+        if !project.shots.isEmpty {
+            let previous=max(0,index-1)
+            var shot=project.shots[previous]
+            shot.frames += removed.frames
+            for i in shot.effects.indices where shot.effects[i].name.contains("-out") && shot.effects[i].start >= 0 {
+                shot.effects[i].start += removed.frames
+            }
+            if shot.kind != .title, let media=project.videos.first(where:{$0.id==shot.source}), speed(shot)>0 {
+                let available=Double(max(1,min(media.frames,shot.sourceEnd ?? media.frames)-shot.offset))
+                shot.playbackRate=min(speed(shot),available/Double(shot.frames))
+                shot.holdFrames=nil
+            }
+            project.shots[previous]=shot
+        }
+        return excluded?.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    static func playback(_ shot:Shot, available:Int) -> (rate:Double,hold:Int) {
+        var rate=speed(shot)
+        var hold=min(shot.frames-1,max(0,shot.holdFrames ?? 0))
+        guard rate > 0 else{return (rate,hold)}
+        let required=Double(shot.frames-hold)*rate
+        if Double(available)+0.000001 < required {
+            if shot.kind == .montage {
+                rate=max(min(0.5,rate),Double(available)/Double(shot.frames-hold))
+            }
+            let moving=max(1,Int((Double(available)/rate+0.000001).rounded(.down)))
+            hold=max(hold,shot.frames-moving)
+        }
+        return (rate,hold)
+    }
+
+    // The transition occupies the beginning of the incoming slot. Extend the
+    // outgoing picture with unused source frames, or keep its last picture.
+    static func transitionTail(_ previous:Shot, frames:Int, in project:Project) -> Shot {
+        var tail=previous
+        tail.frames=frames
+        tail.incomingTransition=nil
+        tail.effects=previous.effects.map { effect in
+            if effect.name.contains("dynamic") && effect.name.contains("scale") {
+                return Effect(name:"scale115",start:effect.start,frames:effect.frames)
+            }
+            return Effect(name:effect.name,start:effect.start-previous.frames,frames:effect.frames)
+        }
+        guard previous.kind != .title,
+              let media=project.videos.first(where:{$0.id==previous.source}) else{return tail}
+        let motion=playback(previous,available:max(1,sourceFramesLeft(previous,media:media)))
+        let end=previous.offset+sourceSpan(previous,media:media)
+        let left=min(media.frames,previous.sourceEnd ?? media.frames)-end
+        let moving=motion.rate>0 && motion.hold==0 ? Int(min(Double(frames),Double(max(0,left))/motion.rate)) : 0
+        tail.offset=moving>0 ? end : max(previous.offset,end-1)
+        tail.playbackRate=moving>0 ? motion.rate : 0
+        tail.holdFrames=moving>0 ? frames-moving : nil
+        return tail
+    }
+
+    static func sourceSpan(_ shot:Shot, media:Media) -> Int {
+        let available=max(1,sourceFramesLeft(shot,media:media))
+        let motion=playback(shot,available:available)
+        let frames=Double(shot.frames-motion.hold)*motion.rate
+        return max(1,min(available,Int((frames-0.000001).rounded(.up))))
+    }
+
+    static func slideShot(_ id:UUID, to offset:Int, in project:inout Project) -> Bool {
+        guard let index=project.shots.firstIndex(where:{$0.id==id}) else{return false}
+        var shot=project.shots[index]
+        guard !shot.locked, shot.kind != .title, shot.offset != offset,
+              let media=project.videos.first(where:{$0.id==shot.source}),
+              sourceFramesLeft(shot,media:media)>0,
+              (0...(media.frames-sourceSpan(shot,media:media))).contains(offset) else{return false}
+        let motion=playback(shot,available:sourceFramesLeft(shot,media:media))
+        shot.offset=offset
+        shot.sourceEnd=nil
+        shot.playbackRate=motion.rate
+        shot.holdFrames=motion.hold == 0 ? nil : motion.hold
+        project.shots[index]=shot
+        return true
+    }
+
+    static func sourceFramesLeft(_ shot:Shot, media:Media) -> Int {
+        max(0,min(media.frames,shot.sourceEnd ?? media.frames)-shot.offset)
+    }
+
+    static func rollLimits(after index:Int,in project:Project) -> ClosedRange<Int> {
+        guard project.shots.indices.contains(index),project.shots.indices.contains(index+1) else{return 0...0}
+        let left=project.shots[index], right=project.shots[index+1]
+        guard !left.locked,!right.locked else{return 0...0}
+        var lower=max(1-left.frames,right.frames-108000)
+        var upper=min(right.frames-1,108000-left.frames)
+        if left.kind != .title {
+            guard let media=project.videos.first(where:{$0.id==left.source}) else{return 0...0}
+            let available=sourceFramesLeft(left,media:media)
+            guard available > 0 else{return 0...0}
+            let motion=playback(left,available:available)
+            if motion.rate > 0 {
+                let capacity=Int(min(108000,(Double(available)/motion.rate+0.000001).rounded(.down)))
+                upper=min(upper,max(0,capacity+motion.hold-left.frames))
+            }
+        }
+        if right.kind != .title {
+            guard let media=project.videos.first(where:{$0.id==right.source}) else{return 0...0}
+            let available=sourceFramesLeft(right,media:media)
+            guard available > 0 else{return 0...0}
+            let motion=playback(right,available:available)
+            if motion.rate > 0 {
+                let lead=Int(min(108000,(Double(right.offset)/motion.rate+0.000001).rounded(.down)))
+                lower=max(lower,-lead)
+                upper=min(upper,right.frames-motion.hold-1)
+            }
+        }
+        return lower...upper
+    }
+
+    static func rollCut(after index:Int, by requested:Int, in project:inout Project) -> Bool {
+        let limits=rollLimits(after:index,in:project)
+        let shift=min(limits.upperBound,max(limits.lowerBound,requested))
+        guard shift != 0 else{return false}
+        for (i,change) in [(index,shift),(index+1,-shift)] {
+            var shot=project.shots[i]
+            var hold=0
+            if shot.kind != .title, let media=project.videos.first(where:{$0.id==shot.source}) {
+                let motion=playback(shot,available:sourceFramesLeft(shot,media:media))
+                shot.playbackRate=motion.rate
+                hold=motion.hold
+                if i == index+1 {
+                    shot.offset += Int((Double(shift)*motion.rate).rounded(.down))
+                } else if shift < 0 {
+                    hold=max(0,hold+shift)
+                }
+            }
+            shot.frames += change
+            shot.holdFrames=hold == 0 ? nil : min(hold,shot.frames-1)
+            shot.effects=shot.effects.compactMap { original in
+                var effect=original
+                if effect.name.contains("-out"),effect.start >= 0 {
+                    effect.start=max(0,effect.start+change)
+                }
+                effect.frames=min(effect.frames,shot.frames-effect.start)
+                return effect.frames > 0 ? effect:nil
+            }
+            project.shots[i]=shot
+        }
+        return true
+    }
+
     static func speed(_ s: Shot) -> Double {
         if let rate = s.playbackRate { return rate }
         let tags = s.effects.map(\.name)
