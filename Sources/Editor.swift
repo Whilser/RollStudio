@@ -54,6 +54,9 @@ struct Editor: View {
         guard musicInfo?.url == project.music else{return nil}
         return musicInfo?.duration
     }
+    private var musicEndFrame: Int? {
+        musicDuration.map {project.musicFrames(duration:$0,limit:project.seconds*30)}
+    }
     private var blackTailFrames: Int {
         musicDuration.map {project.musicTailFrames(duration:$0)} ?? 0
     }
@@ -246,6 +249,10 @@ struct Editor: View {
                                         Button("Заменить фрагмент"){selected=s.id;refresh(only:s.id)}.disabled(s.locked)
                                         Button("Заменить на…"){panel = .replace(s.id)}
                                             .disabled(s.locked || project.eligible.isEmpty)
+                                    }
+                                    if i==project.shots.count-1,let end=musicEndFrame,end>project.frames,
+                                       Engine.lastShotLimits(in:project,musicEnd:end).contains(end-project.frames) {
+                                        Button("Растянуть до конца музыки"){trimLastShot(s.id,by:end-project.frames)}
                                     }
                                     Button("Вставить перед…"){panel = .insert(s.id,false)}.disabled(project.eligible.isEmpty)
                                     Button("Вставить после…"){panel = .insert(s.id,true)}.disabled(project.eligible.isEmpty)
@@ -516,20 +523,38 @@ struct Editor: View {
     }
 
     @ViewBuilder private func rollHandle(for shot:Shot,boundary:Int,leading:Bool) -> some View {
-        let limits=Engine.rollLimits(after:boundary-1,in:project)
-        if limits != 0...0 {
-            let left=project.shots[boundary-1], right=project.shots[boundary]
-            let frame=project.shots.prefix(boundary).reduce(0){$0+$1.frames}
-            RollCutHandle(frame:frame,leftFrames:left.frames,rightFrames:right.frames,leading:leading,
-                          limits:limits,marks:musicCuts) { delta in
-                var updated=project
-                guard let current=updated.shots.firstIndex(where:{$0.id==shot.id}) else{return}
-                let previous=leading ? current-1 : current
-                guard Engine.rollCut(after:previous,by:delta,in:&updated) else{return}
-                applyEdit(updated,exclusions:excludedSources,name:"Передвинуть склейку")
-                selected=shot.id
+        if !leading,boundary==project.shots.count {
+            let end=musicEndFrame
+            let limits=Engine.lastShotLimits(in:project,musicEnd:end)
+            if limits != 0...0 {
+                RollCutHandle(frame:project.frames,leftFrames:shot.frames,rightFrames:nil,leading:false,
+                              limits:limits,marks:musicCuts+(end.map {[$0]} ?? [])) { delta in
+                    trimLastShot(shot.id,by:delta)
+                }
+            }
+        } else {
+            let limits=Engine.rollLimits(after:boundary-1,in:project)
+            if limits != 0...0 {
+                let left=project.shots[boundary-1], right=project.shots[boundary]
+                let frame=project.shots.prefix(boundary).reduce(0){$0+$1.frames}
+                RollCutHandle(frame:frame,leftFrames:left.frames,rightFrames:right.frames,leading:leading,
+                              limits:limits,marks:musicCuts) { delta in
+                    var updated=project
+                    guard let current=updated.shots.firstIndex(where:{$0.id==shot.id}) else{return}
+                    let previous=leading ? current-1 : current
+                    guard Engine.rollCut(after:previous,by:delta,in:&updated) else{return}
+                    applyEdit(updated,exclusions:excludedSources,name:"Передвинуть склейку")
+                    selected=shot.id
+                }
             }
         }
+    }
+
+    private func trimLastShot(_ id:UUID,by delta:Int) {
+        var updated=project
+        guard updated.shots.last?.id==id,Engine.trimLastShot(by:delta,in:&updated,musicEnd:musicEndFrame) else{return}
+        applyEdit(updated,exclusions:excludedSources,name:"Изменить конец фильма")
+        selected=id
     }
 
     private var timelineHeading: some View {

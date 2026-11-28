@@ -410,6 +410,37 @@ enum Engine {
         }
     }
 
+    static func lastShotLimits(in project:Project,musicEnd:Int?) -> ClosedRange<Int> {
+        guard let shot=project.shots.last,!shot.locked,(1...108000).contains(shot.frames) else{return 0...0}
+        var naturalLength=shot.frames
+        if shot.kind == .title {
+            naturalLength=project.seconds*30-project.frames+shot.frames
+        } else {
+            guard let media=project.videos.first(where:{$0.id==shot.source}) else{return 0...0}
+            let available=sourceFramesLeft(shot,media:media)
+            guard available>0 else{return 0...0}
+            let motion=playback(shot,available:available)
+            if motion.rate>0 {
+                naturalLength=Int(min(108000,(Double(available)/motion.rate+0.000001).rounded(.down)))+motion.hold
+            }
+        }
+        let desired=musicEnd.map {$0-project.frames} ?? (naturalLength-shot.frames)
+        return (1-shot.frames)...min(108000-shot.frames,max(0,desired))
+    }
+
+    static func trimLastShot(by requested:Int,in project:inout Project,musicEnd:Int?) -> Bool {
+        let limits=lastShotLimits(in:project,musicEnd:musicEnd)
+        let change=min(limits.upperBound,max(limits.lowerBound,requested))
+        guard change != 0,var last=project.shots.last else{return false}
+        let length=last.frames+change
+        if last.kind != .title,let media=project.videos.first(where:{$0.id==last.source}) {
+            retimeRolledShot(&last,media:media,newLength:length,atStart:false)
+        }
+        resizeShot(&last,to:length)
+        project.shots[project.shots.count-1]=last
+        return true
+    }
+
     static func rollLimits(after index:Int,in project:Project) -> ClosedRange<Int> {
         guard project.shots.indices.contains(index),project.shots.indices.contains(index+1) else{return 0...0}
         let left=project.shots[index], right=project.shots[index+1]

@@ -3,7 +3,7 @@ import SwiftUI
 struct RollCutHandle: View {
     let frame: Int
     let leftFrames: Int
-    let rightFrames: Int
+    let rightFrames: Int?
     let leading: Bool
     let limits: ClosedRange<Int>
     let marks: [Int]
@@ -25,7 +25,7 @@ struct RollCutHandle: View {
             .overlay(alignment:.top) {
                 if let drag {
                     let delta=adjustment(for:drag)
-                    Text("\(timecode(leftFrames+delta)) · \(timecode(rightFrames-delta))")
+                    Text(dragLabel(delta))
                         .font(.caption.monospacedDigit())
                         .padding(.horizontal,6).padding(.vertical,3)
                         .background(.regularMaterial,in:RoundedRectangle(cornerRadius:4))
@@ -37,7 +37,7 @@ struct RollCutHandle: View {
             .gesture(DragGesture(minimumDistance:2,coordinateSpace:.global)
                 .updating($drag) { value,state,_ in state=value.translation.width }
                 .onEnded { commit(adjustment(for:$0.translation.width)) })
-            .help("Перетащите склейку между кадрами")
+            .help(rightFrames == nil ? "Перетащите, чтобы изменить конец фильма" : "Перетащите склейку между кадрами")
             .accessibilityLabel(leading ? "Левая граница кадра" : "Правая граница кадра")
             .accessibilityValue(timecode(frame))
             .accessibilityAdjustableAction { direction in
@@ -49,16 +49,22 @@ struct RollCutHandle: View {
             }
     }
 
-    private func pointsPerFrame(_ frames:Int) -> CGFloat {
-        max(72,min(360,Double(frames)*0.95))/Double(frames)
+    private func dragLabel(_ delta:Int) -> String {
+        let left=timecode(leftFrames+delta)
+        return rightFrames.map {"\(left) · \(timecode($0-delta))"} ?? left
+    }
+
+    private func pointsPerFrame(toLeft:Bool) -> CGFloat {
+        guard let frames=toLeft ? leftFrames : rightFrames else{return 0.95}
+        return max(72,min(360,Double(frames)*0.95))/Double(frames)
     }
 
     private func position(for delta:Int) -> CGFloat {
-        CGFloat(delta)*pointsPerFrame(delta<0 ? leftFrames:rightFrames)
+        CGFloat(delta)*pointsPerFrame(toLeft:delta<0)
     }
 
     private func adjustment(for distance:CGFloat) -> Int {
-        let raw=Int((distance/pointsPerFrame(distance<0 ? leftFrames:rightFrames)).rounded())
+        let raw=Int((distance/pointsPerFrame(toLeft:distance<0)).rounded())
         let shift=min(limits.upperBound,max(limits.lowerBound,raw))
         guard shift != 0 else{return 0}
         let target=position(for:shift)
